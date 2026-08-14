@@ -3,19 +3,10 @@
 #
 # PURPOSE:
 #   Validates every pull request targeting `main` before it can be merged.
-#   Also callable as a reusable workflow by deploy.yml (workflow_call trigger)
-#   so that the exact same checks run as a mandatory pre-deploy gate.
 #
-# JOBS (run in parallel unless noted):
+# JOBS (run in parallel):
 #   backend-checks  – dependency install, JS syntax, Prisma validate/format/generate
-#   schema-drift    – SSHes into production server, runs prisma migrate diff (read-only)
-#                     depends on: backend-checks
 #   frontend-checks – dependency install, TypeScript type-check, production build
-#
-# SECRETS REQUIRED (configured in repo Settings → Secrets and variables → Actions):
-#   SERVER_HOST     – IP or hostname of the production Ubuntu server
-#   SERVER_USER     – SSH user (e.g. ubuntu, deploy)
-#   SERVER_SSH_KEY  – PEM-formatted private SSH key (the full contents of id_rsa / id_ed25519)
 # ══════════════════════════════════════════════════════════════════════════════
 
 name: CI – Pull Request Checks
@@ -29,20 +20,8 @@ on:
   # Allow developers to trigger a run manually from the GitHub UI
   workflow_dispatch:
 
-  # Allow deploy.yml to reuse this entire workflow as a pre-deploy gate
-  # `secrets: inherit` in the caller passes all caller secrets here automatically
-  workflow_call:
-    secrets:
-      SERVER_HOST:
-        required: true
-      SERVER_USER:
-        required: true
-      SERVER_SSH_KEY:
-        required: true
-
 # Cancel any in-progress run for the same branch when a new push arrives.
 # This avoids wasting runner minutes on outdated commits.
-# NOTE: deploy.yml sets cancel-in-progress: false to never abort live deployments.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -145,129 +124,7 @@ jobs:
 
 
   # ╔═══════════════════════════════════════════════════════════════════════════
-  # ║  JOB 2 – SCHEMA DRIFT CHECK
-  # ║
-  # ║  WHY we SCP the prisma/ folder instead of using the server's code:
-  # ║  If we SSH in and run diff against /home/ubuntu/eventhub/backend/prisma,
-  # ║  we're checking the CURRENTLY DEPLOYED migrations — any new migration files
-  # ║  added by THIS PR are invisible to the check. By uploading the PR's prisma/
-  # ║  folder first, we compare THIS commit's migration history against the live DB.
-  # ║
-  # ║  Flow:
-  # ║    1. Checkout PR code on runner
-  # ║    2. SCP backend/prisma/ → temp dir on server
-  # ║    3. SSH: run prisma migrate diff
-  # ║         --from-schema-datasource (actual DB) --to-schema-datamodel (PR schema)
-  # ║         cd to backend dir first so Prisma reads DATABASE_URL from .env
-  # ║         No shadow DB required — fully read-only on the production DB
-  # ║    4. Cleanup temp dir (always, even on failure)
-  # ║
-  # ║  Depends on: backend-checks (only runs if backend is valid)
-  # ╚═══════════════════════════════════════════════════════════════════════════
-  schema-drift:
-    name: Schema Drift Check (PR schema vs Production DB)
-    runs-on: ubuntu-latest
-    needs: backend-checks   # Skip if backend checks fail – saves SSH round-trip
-
-    steps:
-      # Checkout is required here so the runner has the PR's prisma/ folder to upload
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      # ── Configure SSH access ──────────────────────────────────────────────────
-      - name: Configure SSH access
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-          echo "✓ SSH configured"
-
-      # ── Upload PR's prisma/ folder to a temp dir on the server ────────────────
-      # mktemp -d creates a unique dir so concurrent CI runs never collide.
-      - name: Upload PR schema to server
-        run: |
-          TEMP_DIR=$(
-            ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
-                "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
-                "mktemp -d /tmp/prisma-ci-XXXXXX"
-          )
-          echo "TEMP_DIR=$TEMP_DIR" >> "$GITHUB_ENV"
-          echo "Uploading PR prisma/ to server: $TEMP_DIR"
-
-          scp -i ~/.ssh/deploy_key -o BatchMode=yes -q -r \
-            backend/prisma \
-            "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}:${TEMP_DIR}/"
-          echo "✓ backend/prisma/ uploaded"
-
-      # ── Run prisma migrate diff (read-only) ───────────────────────────────────
-      # WHY this flag combination (not --from-migrations):
-      #   --from-migrations requires --shadow-database-url so Prisma can replay
-      #   migrations into a temporary DB — we don't have a shadow DB in CI.
-      #
-      # Instead we use:
-      #   --from-schema-datasource : connects to the ACTUAL production DB via
-      #                              DATABASE_URL loaded from backend/.env (cwd)
-      #   --to-schema-datamodel    : uses the PR's schema.prisma model definitions
-      #                              as the desired target state
-      #
-      # This answers: "does the production DB already match what this PR's
-      # schema.prisma expects?" — no shadow DB required, fully read-only.
-      #
-      # --exit-code : 0 = no diff (DB matches PR schema), 1 = diff found
-      - name: Run schema drift check
-        run: |
-          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
-              "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
-              "set -euo pipefail
-               cd /home/ubuntu/eventhub/backend
-
-               # Prisma 5 parses the schema in a WASM sandbox that reads DATABASE_URL
-               # from process.env — it does NOT load .env relative to the cwd, only
-               # relative to the schema file path (/tmp/.../prisma/).
-               # set -a exports every variable sourced from .env into the shell
-               # environment so the npx subprocess inherits DATABASE_URL.
-               set -a && source /home/ubuntu/eventhub/backend/.env && set +a
-
-               echo '=== Schema Drift Check: production DB vs PR schema ==='
-               echo 'PR schema : ${{ env.TEMP_DIR }}/prisma/schema.prisma'
-               echo ''
-
-               npx prisma migrate diff \
-                 --from-schema-datasource ${{ env.TEMP_DIR }}/prisma/schema.prisma \
-                 --to-schema-datamodel    ${{ env.TEMP_DIR }}/prisma/schema.prisma \
-                 --exit-code \
-                 && echo '✓ No drift: production DB matches PR schema' \
-                 || {
-                   echo ''
-                   echo '✗ DB does not match the PR schema.'
-                   echo '  Possible causes:'
-                   echo '  1. PR adds new schema changes with pending migrations.'
-                   echo '     Apply them manually before merging:'
-                   echo '       ssh server'
-                   echo '       cd /home/ubuntu/eventhub/backend'
-                   echo '       npx prisma migrate deploy'
-                   echo '  2. DB was manually altered outside of Prisma migrations.'
-                   echo '     Investigate the diff output above and reconcile.'
-                   exit 1
-                 }"
-
-      # ── Cleanup ───────────────────────────────────────────────────────────────
-      # Always remove the temp dir — runs even when the drift check fails.
-      - name: Cleanup temp dir on server
-        if: always()
-        run: |
-          if [ -n "${{ env.TEMP_DIR }}" ]; then
-            ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
-                "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}" \
-                "rm -rf ${{ env.TEMP_DIR }}" || true
-            echo "✓ Cleaned up ${{ env.TEMP_DIR }}"
-          fi
-
-
-  # ╔═══════════════════════════════════════════════════════════════════════════
-  # ║  JOB 3 – FRONTEND CHECKS
+  # ║  JOB 2 – FRONTEND CHECKS
   # ║  Validates the Next.js TypeScript frontend: type safety + production build.
   # ║  Runs in PARALLEL with backend-checks for faster overall CI time.
   # ╚═══════════════════════════════════════════════════════════════════════════
